@@ -240,6 +240,8 @@ Python MCP Server (autocad_mcp)
 
 The File IPC backend sends keystrokes to AutoCAD's MDIClient window via `PostMessageW(WM_CHAR)`, triggering the `(c:mcp-dispatch)` AutoLISP command. This approach does **not** steal window focus — you can continue working in other applications while automation runs.
 
+> **Kết nối với AutoCAD bản đầy đủ (Windows):** lệnh được kích hoạt qua COM. Khi AutoCAD đang bận, máy chủ tự động gửi lại trong tối đa 10 giây; khi AutoCAD được khởi động lại, máy chủ tự động kết nối lại mà không cần khởi động lại MCP.
+
 ## Environment Variables
 
 | Variable | Default | Description |

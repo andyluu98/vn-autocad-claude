@@ -30,7 +30,21 @@ log = structlog.get_logger()
 # IPC settings
 POLL_INTERVAL = 0.1  # seconds
 TIMEOUT = IPC_TIMEOUT  # seconds (configurable via AUTOCAD_MCP_IPC_TIMEOUT)
+COM_BUSY_TIMEOUT = 10.0  # seconds to keep retrying while AutoCAD rejects COM calls
+COM_RETRY_INTERVAL = 0.05  # seconds between those retries
 STALE_THRESHOLD = 60.0  # clean up files older than this
+
+# COM errors which prove the call never ran in AutoCAD, so sending it again is safe
+COM_BUSY_ERRORS = {
+    -2147418111,  # RPC_E_CALL_REJECTED
+    -2147417846,  # RPC_E_SERVERCALL_RETRYLATER
+}
+COM_GONE_ERRORS = {
+    -2147023174,  # RPC_S_SERVER_UNAVAILABLE
+    -2147417848,  # RPC_E_DISCONNECTED
+    -2147418094,  # RPC_E_SERVER_DIED_DNE
+    -2147220995,  # CO_E_OBJNOTCONNECTED
+}
 
 
 def find_autocad_window() -> int | None:
@@ -64,6 +78,7 @@ class FileIPCBackend(AutoCADBackend):
         self._ipc_dir = Path(IPC_DIR)
         self._screenshot_provider = None
         self._acad_com = None  # COM handle for full AutoCAD (preferred trigger)
+        self._com_seen = False  # full AutoCAD was reached over COM in this session
         self._mac_app: str | None = None  # e.g. "AutoCAD 2025" on macOS
         self._lock = asyncio.Lock()  # Single in-flight command
 
@@ -132,6 +147,8 @@ class FileIPCBackend(AutoCADBackend):
         # Ping the dispatcher to verify it's loaded
         result = await self._dispatch("ping", {})
         if not result.ok:
+            if not (result.error or "").startswith("Timeout"):
+                return result  # e.g. AutoCAD busy: not a missing dispatcher
             lisp_path = str(LISP_DIR / "mcp_dispatch.lsp").replace("\\", "/")
             mac_hint = (
                 "\nOn Mac also check Accessibility permission for the app running "
@@ -189,8 +206,11 @@ class FileIPCBackend(AutoCADBackend):
             tmp_file.write_text(json.dumps(payload), encoding="utf-8")
             tmp_file.rename(cmd_file)
 
-            # Type the fixed dispatch trigger
-            self._type_dispatch_trigger()
+            # Send the fixed dispatch trigger. A result file means the command ran
+            # anyway (e.g. picked up by another client's trigger): report that instead.
+            error = await self._trigger_dispatch()
+            if error and not result_file.exists():
+                return CommandResult(ok=False, error=error)
 
             # Poll for result
             deadline = time.time() + TIMEOUT
@@ -245,27 +265,84 @@ class FileIPCBackend(AutoCADBackend):
         except Exception:
             return None
 
-    def _acquire_com(self):
-        """Try to grab the running full-AutoCAD COM object (None on LT/failure)."""
+    def _acquire_com(self) -> bool:
+        """Attach to the running full AutoCAD; _acad_com stays None on LT/failure.
+
+        Returns True when AutoCAD is there but too busy to answer (try again).
+        """
+        self._acad_com = None
         if sys.platform != "win32":
-            return
+            return False
         try:
-            import pythoncom  # noqa: F401  (ensures COM is initialized in this thread)
+            import pythoncom
             import win32com.client
 
+            pythoncom.CoInitialize()  # same thread as every later call: the event loop's
+            # Do not read a property here: a busy AutoCAD would reject it and
+            # a perfectly good handle would be thrown away.
             self._acad_com = win32com.client.GetActiveObject("AutoCAD.Application")
-            log.info("com_acquired", name=str(self._acad_com.Name))
+            self._com_seen = True
+            log.info("com_acquired")
         except Exception as e:
-            self._acad_com = None
+            if getattr(e, "hresult", None) in COM_BUSY_ERRORS:
+                self._com_seen = True
+                return True
             log.info("com_unavailable", error=str(e))
+        return False
+
+    async def _trigger_dispatch(self) -> str | None:
+        """Trigger the dispatcher; return an error message, or None when sent.
+
+        Full AutoCAD rejects COM calls while it is busy (redrawing, running a
+        command, mouse activity). Falling back to WM_CHAR would not help, because
+        full AutoCAD ignores it, so the call is retried instead. Only errors which
+        prove that the call did not run are retried.
+        """
+        if self._mac_app:
+            self._type_dispatch_trigger()
+            return None
+
+        deadline = time.monotonic() + COM_BUSY_TIMEOUT
+        reconnected = False
+        while True:
+            if self._acad_com is None:
+                busy = self._acquire_com()
+                if self._acad_com is None and not busy:
+                    if self._com_seen:
+                        return "Lost the COM connection to AutoCAD. Check that AutoCAD is running, then try again."
+                    self._type_dispatch_trigger()  # AutoCAD LT: no COM automation
+                    return None
+
+            if self._acad_com is not None:
+                try:
+                    self._acad_com.ActiveDocument.SendCommand("(c:mcp-dispatch) ")
+                    return None
+                except AttributeError:
+                    # pywin32 hides the COM error of a failed name lookup, so this is
+                    # either a busy AutoCAD or a closed one. Attaching again tells which.
+                    self._acad_com = None
+                except Exception as e:
+                    hresult = getattr(e, "hresult", None)
+                    if hresult not in COM_BUSY_ERRORS:
+                        log.warning("com_dispatch_failed", error=str(e))
+                        self._acad_com = None
+                        if hresult in COM_GONE_ERRORS and not reconnected:
+                            reconnected = True  # AutoCAD was restarted: attach to the new instance
+                            continue
+                        return f"AutoCAD did not accept the command: {e}"
+
+            if time.monotonic() >= deadline:
+                return (
+                    f"AutoCAD was busy for {COM_BUSY_TIMEOUT:.0f} s. Finish the running command or "
+                    "close the open dialog in AutoCAD, then try again."
+                )
+            await asyncio.sleep(COM_RETRY_INTERVAL)
 
     def _type_dispatch_trigger(self):
-        """Trigger '(c:mcp-dispatch)' in AutoCAD.
+        """Type the trigger where COM is not available.
 
-        Prefers COM ActiveDocument.SendCommand (reliable on full AutoCAD).
-        Falls back to posting WM_CHAR to the command line for LT, which has
-        no COM automation interface. On macOS, types the MCPD alias into
-        AutoCAD for Mac via System Events.
+        AutoCAD LT: posts '(c:mcp-dispatch)' as WM_CHAR to the command line.
+        macOS: types the MCPD alias into AutoCAD for Mac via System Events.
         """
         if self._mac_app:
             from autocad_mcp.macos import send_trigger
@@ -273,19 +350,6 @@ class FileIPCBackend(AutoCADBackend):
             send_trigger(self._mac_app)
             return
 
-        # Preferred path: COM SendCommand (full AutoCAD)
-        if self._acad_com is not None:
-            try:
-                import pythoncom
-
-                pythoncom.CoInitialize()
-                self._acad_com.ActiveDocument.SendCommand("(c:mcp-dispatch) ")
-                return
-            except Exception as e:
-                log.error("com_dispatch_failed", error=str(e))
-                self._acad_com = None  # fall through to WM_CHAR
-
-        # Fallback path: post keystrokes to the command line (AutoCAD LT)
         try:
             import ctypes
 

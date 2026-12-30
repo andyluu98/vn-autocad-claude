@@ -5,12 +5,15 @@ result parsing, request_id generation, timeout behavior, stale cleanup,
 and CommandResult serialization.
 """
 
+import asyncio
 import json
 import os
+import sys
 import tempfile
 import time
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -536,3 +539,214 @@ class TestVariableNameStripping:
         names = None
         names_str = "" if not names else ";".join(names)
         assert names_str == ""
+
+
+# ---------------------------------------------------------------------------
+# COM trigger: busy, restarted or missing AutoCAD
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="COM exists only on Windows")
+class TestComBusyRetry:
+    """AutoCAD rejecting a COM call must not disable COM for the rest of the session.
+
+    GetActiveObject is always replaced, so these tests never touch a running AutoCAD.
+    """
+
+    REJECTED = -2147418111  # RPC_E_CALL_REJECTED
+    RETRY_LATER = -2147417846  # RPC_E_SERVERCALL_RETRYLATER
+    SERVER_UNAVAILABLE = -2147023174  # RPC_S_SERVER_UNAVAILABLE
+    CALL_FAILED = -2147023170  # RPC_S_CALL_FAILED: may have run before failing
+    NOT_RUNNING = -2147221021  # MK_E_UNAVAILABLE
+
+    @staticmethod
+    def _com_error(hresult):
+        import pythoncom
+
+        return pythoncom.com_error(hresult, "test", None, None)
+
+    @staticmethod
+    def _app(failures=(), on_send=None):
+        """Fake AutoCAD.Application; SendCommand raises each failure, then succeeds."""
+        failures = list(failures)
+        app = SimpleNamespace(sent=[], attempts=0)
+
+        def send(cmd):
+            app.attempts += 1
+            if failures:
+                raise failures.pop(0)
+            app.sent.append(cmd)
+            if on_send:
+                on_send()
+
+        app.ActiveDocument = SimpleNamespace(SendCommand=send)
+        return app
+
+    @pytest.fixture
+    def running(self, monkeypatch):
+        """What GetActiveObject finds: an app, or an exception to raise."""
+        import win32com.client
+
+        state = SimpleNamespace(found=self._com_error(self.NOT_RUNNING), calls=0)
+
+        def get_active_object(_progid):
+            state.calls += 1
+            found = state.found.pop(0) if isinstance(state.found, list) else state.found
+            if isinstance(found, Exception):
+                raise found
+            return found
+
+        monkeypatch.setattr(win32com.client, "GetActiveObject", get_active_object)
+        return state
+
+    @pytest.fixture
+    def backend(self, running, monkeypatch, tmp_path):
+        from autocad_mcp.backends import file_ipc
+
+        monkeypatch.setattr(file_ipc, "COM_BUSY_TIMEOUT", 0.3)
+        monkeypatch.setattr(file_ipc, "COM_RETRY_INTERVAL", 0.01)
+        monkeypatch.setattr(file_ipc, "TIMEOUT", 0.3)
+        monkeypatch.setattr(file_ipc, "POLL_INTERVAL", 0.01)
+        b = file_ipc.FileIPCBackend()
+        b._ipc_dir = tmp_path
+        b._type_dispatch_trigger = MagicMock()
+        return b
+
+    def _attach(self, backend, running, app):
+        running.found = app
+        backend._acquire_com()
+        running.calls = 0
+
+    def _fake_lisp(self, ipc_dir, executed):
+        """Process one pending command file, as c:mcp-dispatch does."""
+
+        def run():
+            for cmd in sorted(ipc_dir.glob("autocad_mcp_cmd_*.json"))[:1]:
+                req = json.loads(cmd.read_text())
+                executed.append(req["command"])
+                out = ipc_dir / f"autocad_mcp_result_{req['request_id']}.json"
+                out.write_text(json.dumps({"request_id": req["request_id"], "ok": True, "payload": req["command"]}))
+                cmd.unlink()
+
+        return run
+
+    async def test_retries_until_accepted(self, backend, running):
+        app = self._app([
+            self._com_error(self.REJECTED),
+            AttributeError("<unknown>.SendCommand"),
+            self._com_error(self.RETRY_LATER),
+        ])
+        self._attach(backend, running, app)
+        assert await backend._trigger_dispatch() is None
+        assert app.sent == ["(c:mcp-dispatch) "]
+        assert backend._acad_com is app
+        backend._type_dispatch_trigger.assert_not_called()
+
+    async def test_busy_timeout_reports_error_then_recovers(self, backend, running, tmp_path):
+        executed = []
+        busy = self._app([self._com_error(self.REJECTED)] * 10_000)
+        self._attach(backend, running, busy)
+        result = await backend._dispatch("first", {})
+        assert not result.ok and "busy" in result.error
+        assert not list(tmp_path.iterdir())  # nothing left that could run later
+        busy.ActiveDocument = self._app(on_send=self._fake_lisp(tmp_path, executed)).ActiveDocument
+        assert (await backend._dispatch("second", {})).ok
+        assert executed == ["second"]
+        backend._type_dispatch_trigger.assert_not_called()
+
+    async def test_event_loop_runs_while_waiting(self, backend, running):
+        self._attach(backend, running, self._app([self._com_error(self.REJECTED)] * 10_000))
+        waiting = asyncio.create_task(backend._trigger_dispatch())
+        ticks = 0
+        while not waiting.done():
+            await asyncio.sleep(0.01)
+            ticks += 1
+        assert ticks >= 3
+
+    async def test_reconnects_after_autocad_restart(self, backend, running):
+        self._attach(backend, running, self._app([self._com_error(self.SERVER_UNAVAILABLE)]))
+        running.found = fresh = self._app()
+        assert await backend._trigger_dispatch() is None
+        assert len(fresh.sent) == 1 and backend._acad_com is fresh
+
+    async def test_restart_hidden_behind_attribute_error(self, backend, running):
+        """A dead AutoCAD can also surface as AttributeError; it is not 'busy'."""
+        self._attach(backend, running, self._app([AttributeError("ActiveDocument")] * 10_000))
+        running.found = fresh = self._app()
+        assert await backend._trigger_dispatch() is None
+        assert len(fresh.sent) == 1
+
+    async def test_restarted_autocad_still_loading(self, backend, running):
+        """Attaching is rejected at first: keep waiting, never type WM_CHAR."""
+        self._attach(backend, running, self._app([self._com_error(self.SERVER_UNAVAILABLE)]))
+        fresh = self._app()
+        running.found = [self._com_error(self.REJECTED), self._com_error(self.REJECTED), fresh]
+        assert await backend._trigger_dispatch() is None
+        assert len(fresh.sent) == 1
+        backend._type_dispatch_trigger.assert_not_called()
+
+    async def test_closed_autocad_fails_fast_every_time(self, backend, running):
+        self._attach(backend, running, self._app([self._com_error(self.SERVER_UNAVAILABLE)]))
+        running.found = self._com_error(self.NOT_RUNNING)
+        for _ in range(2):
+            assert "Lost the COM connection" in await backend._trigger_dispatch()
+        assert running.calls == 2
+        backend._type_dispatch_trigger.assert_not_called()
+
+    async def test_attach_does_not_read_properties(self, backend, running):
+        """Reading app.Name from a busy AutoCAD used to discard a good handle."""
+
+        class BusyApp:
+            def __getattr__(self, name):
+                raise AttributeError(f"<unknown>.{name}")
+
+        running.found = app = BusyApp()
+        backend._acquire_com()
+        assert backend._acad_com is app
+
+    async def test_autocad_lt_uses_keystrokes(self, backend, running):
+        assert await backend._trigger_dispatch() is None
+        backend._type_dispatch_trigger.assert_called_once_with()
+
+    async def test_other_com_error_is_not_retried(self, backend, running):
+        app = self._app([self._com_error(self.CALL_FAILED)] * 10)
+        self._attach(backend, running, app)
+        assert "did not accept" in await backend._trigger_dispatch()
+        assert app.attempts == 1
+        # the next command attaches again instead of typing keystrokes
+        await backend._trigger_dispatch()
+        assert running.calls == 1
+        backend._type_dispatch_trigger.assert_not_called()
+
+    async def test_error_after_command_ran_returns_its_result(self, backend, running, tmp_path):
+        executed = []
+        lisp = self._fake_lisp(tmp_path, executed)
+        app = self._app()
+
+        def send(_cmd):
+            lisp()
+            raise self._com_error(self.CALL_FAILED)
+
+        app.ActiveDocument.SendCommand = send
+        self._attach(backend, running, app)
+        result = await backend._dispatch("create-line", {})
+        assert result.ok and executed == ["create-line"]
+
+    async def test_simultaneous_commands_each_run_once(self, backend, running, tmp_path):
+        executed = []
+        app = self._app([self._com_error(self.REJECTED)] * 5, on_send=self._fake_lisp(tmp_path, executed))
+        self._attach(backend, running, app)
+        names = [f"cmd{i}" for i in range(5)]
+        results = await asyncio.gather(*(backend._dispatch(n, {}) for n in names))
+        assert [r.payload for r in results] == names
+        assert sorted(executed) == names
+
+    async def test_initialize_reports_busy_not_missing_lisp(self, backend, running, monkeypatch):
+        from autocad_mcp.backends import file_ipc
+
+        monkeypatch.setattr(file_ipc, "find_autocad_window", lambda: 1)
+        monkeypatch.setattr(backend, "_find_command_line_hwnd", lambda: None)
+        running.found = self._app([self._com_error(self.REJECTED)] * 10_000)
+        result = await backend.initialize()
+        assert not result.ok
+        assert "busy" in result.error and "not loaded" not in result.error
